@@ -1,8 +1,8 @@
 {
   "name": "aeloria",
   "private": true,
-  "version": "1.0.0",
-  "description": "Aeloria — 阿凡达风格的悬浮群山飞行竞速世界（Three.js）",
+  "version": "2.0.0",
+  "description": "AELORIA · 蚀日：原创 3D 空战动作冒险（Three.js）",
   "type": "module",
   "scripts": {
     "dev": "vite",

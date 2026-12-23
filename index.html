@@ -3,133 +3,62 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Aeloria · 悬浮之境</title>
+    <title>AELORIA · 蚀日</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%23ffb545'/><circle cx='19' cy='14' r='11' fill='%2310101c'/></svg>" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;700&family=Noto+Sans+SC:wght@300;400;600&display=swap"
-      rel="stylesheet"
-    />
+    <link href="https://fonts.googleapis.com/css2?family=Marcellus&family=Noto+Serif+SC:wght@400;600;900&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <canvas id="scene"></canvas>
+    <canvas id="ov"></canvas>
 
-    <div id="hud" class="hidden">
-      <div id="stormTint"></div>
-      <div id="vignette"></div>
-      <div id="tags"></div>
-      <div id="standings" class="standings"></div>
-      <div class="hud-top">
-        <div class="panel" id="placePanel">
-          <div class="label">名次</div>
-          <div class="value" id="placeValue">1 / 5</div>
-        </div>
-        <div class="panel">
-          <div class="label" id="lapLabel">圈数</div>
-          <div class="value" id="lapValue">1 / 3</div>
-        </div>
-        <div class="panel wide">
-          <div class="label">用时</div>
-          <div class="value big" id="timeValue">00:00.00</div>
-          <div class="sub" id="bestValue">最佳 --:--.--</div>
-        </div>
-        <div class="panel">
-          <div class="label">光环</div>
-          <div class="value" id="ringValue">0 / 28</div>
-        </div>
+    <div id="hud" class="off">
+      <div id="obj"><small></small><b></b><div id="pips"></div></div>
+      <div id="score"><b>0</b><span></span></div>
+      <div id="boss" class="off"><span>噬日者</span><div class="bar"><i></i><u></u></div></div>
+      <div id="vit">
+        <div class="row"><label>生命</label><div class="bar hp"><i></i></div></div>
+        <div class="row"><label>灵息</label><div class="bar en"><i></i></div></div>
       </div>
-      <div id="stormBanner" class="storm-banner"></div>
-      <div id="message" class="message"></div>
-      <div id="ringMarker" class="ring-marker"><div class="diamond"></div><span id="ringDist"></span></div>
-      <div id="ringArrow" class="ring-arrow"></div>
-      <div class="hud-bottom">
-        <div class="gauge">
-          <div class="label">速度 <span class="unit">km/h</span></div>
-          <div class="value" id="speedValue">0</div>
-          <div class="bar"><div id="speedBar"></div></div>
-        </div>
-        <div class="gauge">
-          <div class="label">灵能</div>
-          <div class="bar energy"><div id="energyBar"></div></div>
-        </div>
-        <div class="gauge small">
-          <div class="label">高度 <span class="unit">m</span></div>
-          <div class="value" id="altValue">0</div>
-        </div>
-      </div>
-      <canvas id="minimap" width="200" height="200"></canvas>
-      <div id="flashOverlay"></div>
+      <div id="nova"><svg viewBox="0 0 80 80"><circle cx="40" cy="40" r="34" /><circle id="novaArc" cx="40" cy="40" r="34" pathLength="100" /></svg><b>Q</b><span>新星</span></div>
+      <div id="spd"><b>0</b><small>km/h</small></div>
+      <div id="tip"></div>
+      <div id="toast"></div>
+      <div id="unlock" class="off">点击画面接管鼠标 <small>（也可用方向键瞄准，J 射击，K 锁定）</small></div>
     </div>
 
-    <div id="menu" class="overlay hidden">
-      <div class="menu-card">
-        <div class="title">AELORIA</div>
-        <div class="subtitle">悬浮之境 · 风暴竞速</div>
-        <p class="lore">
-          在潘多拉遥远的星系边缘，Aeloria 的群山被磁通涡流托举在无尽云海之上。古老的纳美部族在山间点亮光环，
-          作为成年礼的飞行赛道。乘上你的伊卡兰，穿过所有光环——但要当心：风暴总在你飞得最快的时候到来。
-        </p>
-        <div class="menu-buttons">
-          <button id="btnRace" class="btn primary">开始竞速 <small>3 圈 · 4 位对手</small></button>
-          <button id="btnFree" class="btn">自由飞行</button>
-        </div>
-        <div class="best-line">最佳成绩：<span id="menuBest">--:--.--</span></div>
-        <div class="settings">
-          <label><input type="checkbox" id="optQuality" /> 高画质（泛光）</label>
-          <label><input type="checkbox" id="optInvert" /> 反转 Y 轴</label>
-          <label>对手难度
-            <select id="optDiff">
-              <option value="easy">简单</option>
-              <option value="normal">普通</option>
-              <option value="hard">困难</option>
-            </select>
-          </label>
-          <label class="slider">鼠标灵敏度 <input type="range" id="optSens" min="0.3" max="2.5" step="0.1" /></label>
-        </div>
-        <div class="controls">
-          <div><kbd>鼠标</kbd> <kbd>W A S D</kbd> <kbd>方向键</kbd><span>转向 / 俯仰（W 抬头）</span></div>
-          <div><kbd>空格</kbd> <kbd>左键</kbd><span>振翅加速</span></div>
-          <div><kbd>Shift</kbd> <kbd>右键</kbd><span>灵能冲刺</span></div>
-          <div><kbd>N</kbd><span>昼夜切换</span> <kbd>T</kbd><span>召唤风暴</span> <kbd>C</kbd><span>切换视角</span></div>
-          <div><kbd>M</kbd><span>静音</span> <kbd>Esc</kbd><span>暂停</span> <kbd>R</kbd><span>重新开始</span></div>
-        </div>
+    <div id="cap"><p></p></div>
+    <div id="card"><h2></h2><p></p></div>
+    <div id="skip">按 <kbd>空格</kbd> 跳过</div>
+
+    <div id="menu" class="scr off">
+      <div class="mast"><h1>AELORIA</h1><h3>蚀 日</h3></div>
+      <nav>
+        <button data-go="story"><b>启程</b><span>当太阳被吞下，你是最后一个仍在飞的人</span></button>
+        <button data-go="endless"><b>无尽蚀潮</b><span id="bestE">一波强过一波，看你能撑多久</span></button>
+        <button data-go="free"><b>自由翱翔</b><span>没有敌人，只有风。按 N 切换天光</span></button>
+        <button data-go="opts"><b>设置</b><span>画质、难度、音量、灵敏度</span></button>
+      </nav>
+      <div class="keys">
+        <span><kbd>鼠标</kbd>飞行方向</span><span><kbd>左键</kbd>灵矢连射</span><span><kbd>右键</kbd>按住锁定，松开齐射</span><span><kbd>Shift</kbd>冲刺</span><span><kbd>空格</kbd>滚转闪避</span><span><kbd>Q</kbd>新星</span><span><kbd>W A S D</kbd>加速 / 侧移 / 急刹</span>
       </div>
     </div>
 
-    <div id="pause" class="overlay hidden">
-      <div class="menu-card compact">
-        <div class="title small">已暂停</div>
-        <div class="menu-buttons">
-          <button id="btnResume" class="btn primary">继续飞行</button>
-          <button id="btnRestart" class="btn">重新开始</button>
-          <button id="btnMenu" class="btn">返回主菜单</button>
-        </div>
-      </div>
-    </div>
+    <div id="opts" class="scr off"><div class="sheet"><h2>设置</h2>
+      <div class="opt"><label>画质</label><div class="seg" data-k="quality"><button data-v="low">流畅</button><button data-v="medium">均衡</button><button data-v="high">极致</button></div></div>
+      <div class="opt"><label>难度</label><div class="seg" data-k="diff"><button data-v="easy">从容</button><button data-v="normal">标准</button><button data-v="hard">噩蚀</button></div></div>
+      <div class="opt"><label>反转 Y 轴</label><div class="seg" data-k="invert"><button data-v="0">关</button><button data-v="1">开</button></div></div>
+      <div class="opt"><label>灵敏度</label><input type="range" id="oS" min="0.3" max="2.5" step="0.05" /></div>
+      <div class="opt"><label>音量</label><input type="range" id="oV" min="0" max="1" step="0.02" /></div>
+      <button class="go" id="optBack">返回</button></div></div>
 
-    <div id="results" class="overlay hidden">
-      <div class="menu-card compact">
-        <div class="title small" id="resTitle">竞速完成</div>
-        <div class="result-place" id="resPlace"></div>
-        <div id="recordBadge" class="record hidden">✦ 新纪录 ✦</div>
-        <div class="result-time" id="resTotal">00:00.00</div>
-        <div class="result-standings" id="resStandings"></div>
-        <div class="result-grid" id="resGrid"></div>
-        <div class="menu-buttons">
-          <button id="btnAgain" class="btn primary">再来一次</button>
-          <button id="btnResMenu" class="btn">返回主菜单</button>
-        </div>
-      </div>
-    </div>
+    <div id="pause" class="scr off"><div class="sheet"><h2>暂停</h2><button class="go" id="pR">继续</button><button class="go alt" id="pC">从检查点重来</button><button class="go alt" id="pO">设置</button><button class="go alt" id="pM">返回标题</button></div></div>
 
-    <div id="loading" class="overlay">
-      <div class="loading-inner">
-        <div class="title">AELORIA</div>
-        <div class="loading-text">正在托起群山……</div>
-      </div>
-    </div>
+    <div id="end" class="scr off"><div class="sheet wide"><small id="eS"></small><h2 id="eT"></h2><div id="eR"></div><dl id="eD"></dl><button class="go" id="eA">再来一次</button><button class="go alt" id="eM">返回标题</button></div></div>
 
+    <div id="load"><div><h1>AELORIA</h1><div class="lb"><i></i></div><p>正在雕刻群山</p></div></div>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

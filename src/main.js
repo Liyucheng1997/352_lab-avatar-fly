@@ -1,596 +1,251 @@
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { G, Mood } from './core/globals.js';
+import { SKY_GLSL, SKY_UNIFORMS } from './core/glsl.js';
+import { FX_DEPTH, FX_DEPTH_U } from './core/fxlib.js';
+import { bakeTextures } from './core/textures.js';
+import { Pipeline } from './core/pipeline.js';
+import { Input } from './core/input.js';
+import { AudioEngine } from './core/audio.js';
+import { clamp, clamp01, damp } from './core/math.js';
+import { World, SHRINES } from './world/world.js';
+import { CreatureLib, mountMaterial } from './entities/mount.js';
+import { Shrine } from './entities/shrine.js';
+import { Enemies } from './entities/enemies.js';
+import { Boss } from './entities/boss.js';
+import { FX } from './game/fx.js';
+import { Weapons } from './game/weapons.js';
+import { Player } from './game/player.js';
+import { CameraRig } from './game/camera.js';
+import { HUD } from './game/hud.js';
+import { Director } from './game/director.js';
 
-import { mulberry32, createNoise3D } from './utils/noise.js';
-import { clamp, damp, dampAngle, formatTime } from './utils/math.js';
-import { Atmosphere } from './world/atmosphere.js';
-import { CloudSea, CloudBank, Woodsprites } from './world/ambient.js';
-import { Mountains } from './world/mountains.js';
-import { SoulTree } from './world/soulTree.js';
-import { Track } from './track.js';
-import { Player } from './player.js';
-import { StormSystem } from './storm.js';
-import { Particles } from './particles.js';
-import { AudioEngine } from './audio.js';
-import { Input } from './input.js';
-import { HUD } from './hud.js';
-import { CameraRig } from './cameraRig.js';
-import { Rivals, DIFFICULTY } from './rivals.js';
-
-const SETTINGS_KEY = 'aeloria.settings';
-const BEST_KEY = 'aeloria.best';
-const DEFAULTS = { quality: 'high', invertY: false, sensitivity: 1, difficulty: 'normal' };
-
-function loadSettings() {
-  try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
-  } catch {
-    return { ...DEFAULTS };
-  }
-}
-function saveSettings(s) {
-  try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
-  } catch {
-    /* 无痕模式下可能不可用 */
-  }
-}
-function loadBest() {
-  try {
-    const v = parseFloat(localStorage.getItem(BEST_KEY));
-    return isFinite(v) ? v : null;
-  } catch {
-    return null;
-  }
-}
-function saveBest(v) {
-  try {
-    localStorage.setItem(BEST_KEY, String(v));
-  } catch {
-    /* 忽略 */
-  }
-}
-
-const COL_GOLD = new THREE.Color(2.6, 1.9, 0.6);
-const COL_ZAP = new THREE.Color(1.6, 1.4, 3.2);
-const COL_DUST = new THREE.Color(0.7, 0.6, 0.45);
+const $ = (s) => document.querySelector(s);
+const store = { get: (k, d) => { try { return { ...d, ...JSON.parse(localStorage.getItem(k) || '{}') }; } catch { return { ...d }; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* 无痕模式 */ } } };
+const DIFF = { easy: { dmg: 0.55, agg: 0.75, hp: 0.8 }, normal: { dmg: 1, agg: 1, hp: 1 }, hard: { dmg: 1.55, agg: 1.4, hp: 1.25 } };
 
 class Game {
   constructor() {
-    this.canvas = document.getElementById('scene');
-    this.settings = loadSettings();
-    this.best = loadBest();
+    this.opt = store.get('aeloria.opts2', { quality: 'high', diff: 'normal', invert: '0', sens: 1, vol: 0.8 });
+    this.best = store.get('aeloria.best2', { endless: 0, wave: 0, story: 0 });
+    this.time = 0; this.scale = 1; this.slowT = 0; this.state = 'load'; this.queue = []; this.heat = 0; this.hurtK = 0; this.shadowTick = 0;
+    this.score = 0; this.combo = 0; this.comboT = 0; this.aggression = this.baseAgg = 1; this.dmgScale = 1; this.hpScale = 1; this.fadeV = 1; this.fadeT = 1; this.stats = {};
+    this.fxU = FX_DEPTH_U; this.fxDepth = FX_DEPTH;
+  }
+  get playing() { return this.state === 'play'; }
 
-    const r = (this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: false, powerPreference: 'high-performance' }));
-    r.toneMapping = THREE.ACESFilmicToneMapping;
-    r.toneMappingExposure = 1.08;
-    r.outputColorSpace = THREE.SRGBColorSpace;
-    r.setPixelRatio(this._pixelRatio());
-    r.setSize(window.innerWidth, window.innerHeight);
+  async init() {
+    const canvas = $('#scene');
+    const r = (this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', stencil: false }));
+    r.toneMapping = THREE.NoToneMapping; r.outputColorSpace = THREE.LinearSRGBColorSpace;
+    r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap; r.info.autoReset = false;
+    this.scene = new THREE.Scene(); this.fxScene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(60, 1, 1, 16000);
+    this.mood = new Mood();
+    this.tex = bakeTextures(r);
+    this.pipe = new Pipeline(r, this.tex);
+    this.pipe.setQuality(this.opt.quality);
+    this.audio = new AudioEngine(); this.audio.vol = this.opt.vol;
+    this.input = new Input(canvas);
 
-    this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.5, 14000);
+    this.sun = new THREE.DirectionalLight(0xffffff, 1);
+    this.sun.castShadow = true; this.sun.shadow.mapSize.setScalar(this.pipe.q.shadow);
+    this.sun.shadow.bias = -0.0004; this.sun.shadow.normalBias = 1.1; this.sun.shadow.radius = 2.2;
+    this.scene.add(this.sun, this.sun.target);
+    this.setupEnv();
 
-    // —— 构建世界 ——
-    this.rng = mulberry32(0xae10a1);
-    const noise = createNoise3D(this.rng);
-    this.atmo = new Atmosphere(this.scene);
-    this.track = new Track(this.scene, this.rng);
-    this.mountains = new Mountains(this.scene, this.rng, noise, this.track);
-    this.soulTree = new SoulTree(this.scene, this.rng, this.mountains.central);
-    this.cloudSea = new CloudSea(this.scene);
-    this.cloudBank = new CloudBank(this.scene, this.rng, this.track);
-    this.sprites = new Woodsprites(this.scene, this.rng, this.track, this.soulTree.top);
-    this.particles = new Particles(this.scene);
-    this.player = new Player(this.scene);
-    this.rivals = new Rivals(this.scene, this.track, this.particles);
-    this.storm = new StormSystem(this.scene, this.rng);
-    this.storm.rivals = this.rivals.list;
-    this.audio = new AudioEngine();
-    this.input = new Input(this.canvas);
-    this.hud = new HUD(this.track, this.mountains, this.rivals);
-    this.rig = new CameraRig(this.camera);
-    this._setupComposer();
+    const bar = $('.lb i'); let wp = 0, cp = 0; const prog = () => (bar.style.transform = `scaleX(${wp * 0.8 + cp * 0.1})`);
+    this.world = new World(this.tex); this.world.setVeg(this.pipe.q.veg);
+    this.lib = new CreatureLib(this.tex);
+    await Promise.all([this.world.load((p) => { wp = p; prog(); }), this.lib.load().then(() => { cp = 1; prog(); })]);
+    $('#load p').textContent = '正在点亮天空'; await new Promise((f) => setTimeout(f, 30));
+    this.scene.add(this.world.group); this.fxScene.add(this.world.fx);
+    this.shrines = SHRINES.map((d) => { const s = new Shrine(d, this.tex, this.world.ground(d.pos[0], d.pos[2], 500)); this.scene.add(s); return s; });
+    this.fx = new FX(this.tex, this.world, this.pipe, this.scene, this.fxScene);
+    this.cam = new CameraRig(this.camera, this);
+    this.hud = new HUD(this);
+    this.enemies = new Enemies(this.scene, this); this.boss = new Boss(this.scene, this);
+    this.player = new Player(this, this.lib);
+    this.weapons = new Weapons(this);
+    this.makeFlock();
+    this.director = new Director(this);
+    this.resize(); addEventListener('resize', () => this.resize());
+    this.bindUI();
+    this.applyOpts();
+    this.newStats();
+    this.toMenu();
+    // 预热着色器，避免首战卡顿
+    this.boss.spawn(new THREE.Vector3(0, 900, 0), new THREE.Vector3(0, 0, 1)); this.boss.active = false; this.flock.visible = true;
+    this.frame(0.016); this.renderer.compile(this.scene, this.camera); this.frame(0.016);
+    this.boss.group.visible = false; this.flock.visible = false;
+    bar.style.transform = 'scaleX(1)';
+    $('#load').style.opacity = 0; setTimeout(() => $('#load').remove(), 1500);
+    this.fade(0);
+    let last = performance.now();
+    const loop = (now) => { requestAnimationFrame(loop); const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!this.frozen) this.frame(dt); this.adapt(dt); };
+    requestAnimationFrame(loop);
+  }
 
-    // —— 状态 ——
-    this.state = 'menu';
-    this.mode = 'race';
-    this.totalLaps = 3;
-    this.time = 0;
-    this.night = 0;
-    this.nightTarget = 0;
-    this.autoU = 0;
-    this.prevPos = new THREE.Vector3();
-    this._bump = new THREE.Vector3();
-    this.lastHit = -10;
-    this.lastWarn = -10;
-    this.lastBump = -10;
-    this.standings = null;
-    this._resetRaceStats();
+  setupEnv() {
+    // 天空 → PMREM 环境光
+    this.pm = new THREE.PMREMGenerator(this.renderer);
+    this.envScene = new THREE.Scene();
+    this.envScene.add(new THREE.Mesh(new THREE.SphereGeometry(50, 48, 24), new THREE.ShaderMaterial({ side: THREE.BackSide, depthWrite: false, uniforms: { ...SKY_UNIFORMS() }, vertexShader: 'varying vec3 vD; void main(){ vD=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }', fragmentShader: `varying vec3 vD; ${SKY_GLSL} void main(){ vec3 d=normalize(vD); vec3 c=skyBase(d); vec3 cl=mix(uCloudDark,uCloudLit*.55+uSunCol*.05,.55); c=mix(c,cl,smoothstep(.02,-.25,d.y)*.85); gl_FragColor=vec4(c*1.15,1.); }` })));
+    this.envT = 0;
+  }
+  updateEnv(rdt) {
+    this.envT -= rdt;
+    if (this.env && !(this.mood.changed && this.envT <= 0) && !this.envDirty) return;
+    this.envDirty = this.mood.changed; this.envT = 0.3;
+    const rt = this.pm.fromScene(this.envScene, 0, 0.1, 100);
+    this.env?.dispose(); this.env = rt; this.scene.environment = rt.texture;
+  }
+  makeFlock() { // 伴飞的野生鳐群
+    const n = 15, m = mountMaterial(this.tex, 'F'), I = (this.flock = new THREE.InstancedMesh(this.lib.flockGeo, m, n));
+    I.frustumCulled = false; I.visible = false; I.customDepthMaterial = m.userData.depth; this.scene.add(I);
+    this.fl = Array.from({ length: n }, (_, i) => ({ a: (i / n) * 6.283, r: 40 + (i % 5) * 26, h: (Math.sin(i * 7.3)) * 34, s: 0.55 + (i % 4) * 0.22, sp: 0.1 + (i % 3) * 0.035 }));
+    this.flC = new THREE.Vector3(0, 300, 1500); this.fo = new THREE.Object3D();
+  }
+  updateFlock(dt) {
+    if (!this.flock.visible) return;
+    const t = this.time, P = this.player, v = new THREE.Vector3().copy(P.pos).addScaledVector(P.dir, 110); this.flC.lerp(v, 1 - Math.exp(-dt * 0.55));
+    this.fl.forEach((f, i) => { const a = f.a + t * f.sp, x = Math.cos(a) * f.r * 1.7, z = Math.sin(a) * f.r; this.fo.position.set(this.flC.x + x, this.flC.y + f.h + Math.sin(t * 0.4 + i) * 9, this.flC.z + z); this.fo.rotation.set(0, Math.atan2(Math.sin(a) * 1.7, -Math.cos(a)), -0.32, 'YXZ'); this.fo.scale.setScalar(f.s); this.fo.updateMatrix(); this.flock.setMatrixAt(i, this.fo.matrix); });
+    this.flock.instanceMatrix.needsUpdate = true;
+  }
 
-    this.player.onFlap = (p) => this.audio.flap(p);
-    this.input.onKey = (code) => this._onKey(code);
-    this.input.onLockChange = (locked) => {
-      if (!locked && (this.state === 'playing' || this.state === 'countdown')) this.pause();
+  // —— 流程 ——
+  newStats() { this.stats = { kills: 0, salvo: 0, graze: 0, skim: 0, hurt: 0, maxCombo: 0, t0: this.time }; this.score = 0; this.combo = 0; }
+  screen(id) { for (const s of ['menu', 'opts', 'pause', 'end']) $('#' + s).classList.toggle('off', s !== id); this.scr = id; }
+  toMenu() { this.state = 'menu'; this.paused = false; this.input.unlock(); this.screen('menu'); this.flock.visible = false; this.director.start('menu'); $('#bestE').textContent = this.best.wave ? `最远第 ${this.best.wave} 波，${this.best.endless.toLocaleString('en-US')} 分` : '一波强过一波，看你能撑多久'; }
+  begin(mode, cp = 0) { this.audio.init(); this.audio.setVolume(this.opt.vol); this.screen(null); this.paused = false; this.mode = mode; this.fadeV = 1; this.fade(0); if (cp === 0) this.newStats(); this.state = 'play'; this.flock.visible = false; this.scale = 1; this.slowT = 0; this.queue = []; this.won = false; this.god = false; this.cine = false; this.input.lock(); this.director.start(mode, cp); }
+  retry() { this.begin(this.mode, this.mode === 'story' ? this.director.checkpoint : 0); }
+  pause(b) { if (!this.playing || this.scr === 'end') return; this.paused = b; this.screen(b ? 'pause' : null); if (b) this.input.unlock(); else this.input.lock(); if (this.audio.ready) b ? this.audio.ctx.suspend() : this.audio.ctx.resume(); }
+  onDeath() { this.fx.explode(this.player.pos, 6, null, [3, 1.6, 0.8]); this.player.mount.visible = this.player.mount.cape.mesh.visible = false; this.slowmo(1.4, 0.2); this.combat = false; this.later(1.0, () => { this.player.mount.visible = this.player.mount.cape.mesh.visible = true; this.finish(false); }); }
+  onVictory() { this.won = true; this.best.story = Math.max(this.best.story, this.score); store.set('aeloria.best2', this.best); this.finish(true); }
+  finish(win) {
+    this.state = 'end'; this.input.unlock(); this.hud.show(false); this.screen('end');
+    const s = this.stats, sec = Math.round(this.time - s.t0), en = this.mode === 'endless';
+    if (en && this.score > this.best.endless) { this.best.endless = this.score; this.best.wave = this.waveN; store.set('aeloria.best2', this.best); }
+    $('#eS').textContent = win ? '黎明' : en ? `止步第 ${this.waveN} 波` : '坠落'; $('#eT').textContent = win ? '太阳还在' : en ? '蚀潮退去' : '风还没停';
+    const rank = win ? (s.hurt < 60 ? 'S' : s.hurt < 160 ? 'A' : s.hurt < 320 ? 'B' : 'C') : ''; $('#eR').textContent = rank;
+    $('#eD').innerHTML = [['得分', this.score.toLocaleString('en-US')], ['用时', `${(sec / 60) | 0}:${String(sec % 60).padStart(2, '0')}`], ['击破', s.kills], ['最高连击', s.maxCombo], ['最大齐射', s.salvo], ['擦弹', s.graze]].map(([a, b]) => `<div><dt>${a}</dt><dd>${b}</dd></div>`).join('');
+    $('#eA').textContent = win ? '再飞一次' : en ? '再来一次' : '从检查点重来'; $('#eM').textContent = win ? '返回标题' : '返回标题';
+  }
+  bindUI() {
+    document.querySelectorAll('button').forEach((b) => { b.addEventListener('mouseenter', () => this.audio.ui(0)); b.addEventListener('click', () => this.audio.ui(1)); });
+    document.querySelectorAll('[data-go]').forEach((b) => (b.onclick = () => { const k = b.dataset.go; if (k === 'opts') { this.back = 'menu'; this.screen('opts'); } else this.begin(k); }));
+    $('#optBack').onclick = () => this.screen(this.back); $('#pR').onclick = () => this.pause(false); $('#pC').onclick = () => { this.audio.ctx?.resume(); this.retry(); }; $('#pO').onclick = () => { this.back = 'pause'; this.screen('opts'); }; $('#pM').onclick = () => { this.audio.ctx?.resume(); this.toMenu(); };
+    $('#eA').onclick = () => (this.won ? this.begin('story') : this.retry()); $('#eM').onclick = () => this.toMenu();
+    document.querySelectorAll('.seg').forEach((s) => s.querySelectorAll('button').forEach((b) => (b.onclick = () => { this.opt[s.dataset.k] = b.dataset.v; this.applyOpts(); })));
+    $('#oS').oninput = (e) => { this.opt.sens = +e.target.value; this.applyOpts(); }; $('#oV').oninput = (e) => { this.opt.vol = +e.target.value; this.applyOpts(); };
+    this.input.onClick = () => { if (this.playing && !this.paused) this.input.lock(); };
+    this.input.onLock = (l) => { if (!l && this.playing && !this.paused && !this.cine && document.hasFocus()) this.pause(true); };
+    this.input.onKey = (k) => {
+      if (k === 'Escape' || k === 'KeyP') { if (this.playing) this.pause(!this.paused); }
+      if (k === 'KeyN') this.director.cycleMood();
+      if (this.cine && this.playing && (k === 'Space' || k === 'Enter')) this.skip = true;
     };
-    this.input.onCanvasClick = () => {
-      if (this.state === 'playing' || this.state === 'countdown') this.input.lock();
-    };
-    this._applySettings();
-    this._bindUI();
-
-    const start = this.track.startFrame();
-    this.player.placeAt(start.pos, start.dir);
-    this.autoU = this.track.nearestU(start.pos);
-    this.rivals.scatter(this.autoU * this.track.length);
-
-    window.addEventListener('resize', () => this._resize());
-    this._resize();
-    this.clock = new THREE.Clock();
-    document.getElementById('loading').classList.add('hidden');
-    this._showMenu();
-    this.renderer.setAnimationLoop(() => this._tick());
+    addEventListener('blur', () => { if (this.playing && !this.cine && !window.__dbg) this.pause(true); });
   }
-
-  _pixelRatio() {
-    return this.settings.quality === 'high' ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
+  applyOpts() {
+    const o = this.opt; store.set('aeloria.opts2', o);
+    document.querySelectorAll('.seg').forEach((s) => s.querySelectorAll('button').forEach((b) => b.classList.toggle('on', String(o[s.dataset.k]) === b.dataset.v)));
+    $('#oS').value = o.sens; $('#oV').value = o.vol; this.input.sens = o.sens; this.input.invert = o.invert === '1'; this.audio.setVolume(o.vol);
+    const d = DIFF[o.diff]; this.dmgScale = d.dmg; this.baseAgg = this.aggression = d.agg; this.hpScale = d.hp;
+    if (this.curQ !== o.quality) { this.curQ = o.quality; this.pipe.dyn = 1; this.capped = false; this.trial = null; this.at = 0; this.pipe.setQuality(o.quality); this.world.setVeg(this.pipe.q.veg); const s = this.sun.shadow; s.mapSize.setScalar(this.pipe.q.shadow); s.map?.dispose(); s.map = null; }
   }
-
-  _setupComposer() {
-    const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
-    const rt = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: 4 });
-    this.composer = new EffectComposer(this.renderer, rt);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.6, 0.45, 0.82);
-    this.composer.addPass(this.bloom);
-    this.composer.addPass(new OutputPass());
-  }
-
-  _resize() {
-    const w = window.innerWidth, h = window.innerHeight;
-    const pr = this._pixelRatio();
-    this.renderer.setPixelRatio(pr);
-    this.renderer.setSize(w, h);
-    this.composer.setPixelRatio(pr);
-    this.composer.setSize(w, h);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
-  }
-
-  _applySettings() {
-    const s = this.settings;
-    this.bloom.enabled = s.quality === 'high';
-    this.input.invertY = s.invertY;
-    this.input.sensitivity = s.sensitivity;
-    this.rivals.difficulty = DIFFICULTY[s.difficulty] || 1;
-    document.getElementById('optDiff').value = s.difficulty;
-    document.getElementById('optQuality').checked = s.quality === 'high';
-    document.getElementById('optInvert').checked = s.invertY;
-    document.getElementById('optSens').value = s.sensitivity;
-  }
-
-  _bindUI() {
-    const $ = (id) => document.getElementById(id);
-    $('btnRace').onclick = () => this.start('race');
-    $('btnFree').onclick = () => this.start('free');
-    $('btnResume').onclick = () => this.resume();
-    $('btnRestart').onclick = () => this.start(this.mode);
-    $('btnMenu').onclick = () => this._showMenu();
-    $('btnAgain').onclick = () => this.start('race');
-    $('btnResMenu').onclick = () => this._showMenu();
-    $('optQuality').onchange = (e) => {
-      this.settings.quality = e.target.checked ? 'high' : 'low';
-      saveSettings(this.settings);
-      this._applySettings();
-      this._resize();
-    };
-    $('optInvert').onchange = (e) => {
-      this.settings.invertY = e.target.checked;
-      saveSettings(this.settings);
-      this._applySettings();
-    };
-    $('optDiff').onchange = (e) => {
-      this.settings.difficulty = e.target.value;
-      saveSettings(this.settings);
-      this._applySettings();
-    };
-    $('optSens').oninput = (e) => {
-      this.settings.sensitivity = parseFloat(e.target.value);
-      saveSettings(this.settings);
-      this._applySettings();
-    };
-  }
-
-  _overlay(id) {
-    for (const o of ['menu', 'pause', 'results']) document.getElementById(o).classList.toggle('hidden', o !== id);
-  }
-
-  _showMenu() {
-    if (this.state === 'playing' || this.state === 'countdown' || this.state === 'paused') {
-      this.autoU = this.track.nearestU(this.player.position);
-      this.rivals.scatter(this.autoU * this.track.length);
+  resize() { const w = innerWidth, h = innerHeight, d = devicePixelRatio || 1; this.camera.aspect = w / h; this.camera.updateProjectionMatrix(); this.pipe.resize(w, h, d); this.hud.resize(w, h, d); }
+  /** 动态分辨率：掉帧时降低内部渲染尺寸；若降了也没变快，说明是刷新率上限，恢复并停手 */
+  adapt(dt) {
+    if (document.hidden || this.capped || dt > 0.049) return;
+    this.ft = damp(this.ft || 0.016, dt, 1.2, dt); this.at = (this.at || 0) + dt;
+    if (this.at < 3.5) return;
+    this.at = 0;
+    const p = this.pipe;
+    if (this.trial) {
+      const { dyn, ft } = this.trial; this.trial = null;
+      if (this.ft > ft * 0.93) { this.capped = true; p.dyn = dyn; p.build(); return; }
     }
-    this.state = 'menu';
-    this.input.unlock();
-    this.hud.setVisible(false);
-    document.getElementById('menuBest').textContent = formatTime(this.best);
-    this._overlay('menu');
+    if (this.ft > 0.0235 && p.dyn > 0.55) { this.trial = { dyn: p.dyn, ft: this.ft }; p.dyn *= 0.85; p.build(); }
   }
 
-  _resetRaceStats() {
-    this.raceTime = 0;
-    this.flightTime = 0;
-    this.lap = 1;
-    this.lapStart = 0;
-    this.lapTimes = [];
-    this.ringsPassed = 0;
-    this.ringsInLap = 0;
-    this.strikes = 0;
-    this.collisions = 0;
-    this.finishTime = null;
+  // —— 事件 ——
+  targets() { return this.boss.active ? [...this.enemies.list, ...this.boss.targets()] : this.enemies.list; }
+  later(t, f) { this.queue.push({ t, f }); }
+  slowmo(d, s) { this.slowT = Math.max(this.slowT, d); this.slowS = s; }
+  fade(v) { this.fadeT = v; }
+  addScore(n) { this.score += Math.round(n); }
+  breakCombo() { this.combo = 0; }
+  onHit(e) { this.hud.hitK = 1; if (e.maxHp > 60 && Math.random() < 0.35) this.hud.num(e.pos, String(9 + ((Math.random() * 5) | 0)), false); }
+  onKill(e) { this.combo++; this.comboT = 5; this.stats.kills++; this.stats.maxCombo = Math.max(this.stats.maxCombo, this.combo); const s = Math.round(e.D.score * (1 + Math.min(this.combo, 40) * 0.05)); this.addScore(s); this.hud.killK = 1; this.hud.num(e.pos, '+' + s, true); this.weapons.dropMotes(e.pos, e.D.motes); }
+  onBossPhase(n) { this.hud.toast(n === 2 ? '日核再生' : '噬日之心暴露'); this.hud.objective('噬日者', n === 2 ? '击碎剩余的日核' : '它张开了嘴。射向喉咙里的太阳', null); this.cam.shake(1.2); }
+  onBossDown() { this.addScore(20000); }
+
+  frame(rdt) {
+    this.rdt = rdt;
+    const frozen = this.paused;
+    if (this.slowT > 0) { this.slowT -= rdt; this.scale = damp(this.scale, this.slowS, 22, rdt); } else this.scale = damp(this.scale, 1, 7, rdt);
+    const dt = frozen ? 0 : rdt * this.scale; this.time += dt; G.uTime.value = this.time;
+    const c = this.input.read(rdt);
+    this.queue = this.queue.filter((q) => { q.t -= dt; if (q.t <= 0) { q.f(); return false; } return true; });
+    if (!frozen) {
+      this.mood.update(rdt);
+      const live = this.playing && !this.cine && this.player.alive;
+      if (live) {
+        if (c.nova && this.player.nova >= 100) { this.player.nova = 0; this.weapons.nova(); }
+        this.player.update(dt, c);
+      } else if (this.state === 'end' && this.player.alive) this.director.autopilot(dt, 40);
+      if (this.playing || this.state === 'end') this.director.update(dt, rdt); else this.director.advance(rdt);
+      if (this.state !== 'menu') { this.enemies.update(dt); this.boss.update(dt); this.weapons.update(dt, live ? c : {}); }
+      this.shrines.forEach((s) => s.update(dt, this.time)); this.updateFlock(dt);
+      this.comboT -= dt; if (this.comboT < 0) this.combo = 0;
+      if (this.director.camFn) { this.director.camFn(rdt); this.cam.finish(rdt, this.director.fov); } else this.cam.follow(Math.max(dt, rdt * 0.35), rdt);
+    }
+    const P = this.player, cp = this.camera.position; G.uPlayer.value.copy(P.pos);
+    // 光照
+    const sc = this.mood.cur.sunCol, m = Math.max(...sc); this.sun.color.setRGB(sc[0] / m, sc[1] / m, sc[2] / m); this.sun.intensity = m * 0.86; this.scene.environmentIntensity = this.mood.cur.ambient * 1.05;
+    this.fitShadow(); this.updateEnv(rdt);
+    this.world.update(cp);
+    // 后期
+    const f = this.pipe.fx, spd = this.cine ? 0 : clamp01((P.speed - 78) / 90);
+    this.hurtK *= Math.exp(-rdt * 3.2); f.uHurt.value = this.playing ? Math.max(this.hurtK * 0.75, P.hp < 28 && P.alive ? 0.22 + 0.12 * Math.sin(this.time * 6) : 0) : 0;
+    f.uRadial.value = damp(f.uRadial.value, this.cine ? 0 : spd * 0.42 + (P.boosting ? 0.5 : 0) + (this.scale < 0.6 ? 0.25 : 0), 5, rdt); f.uChroma.value = 0.22 + spd * 0.5 + this.hurtK * 2.5 + (1 - this.scale) * 0.9; f.uFocus.value = damp(f.uFocus.value, 1 - this.scale, 8, rdt); f.uSat.value = 1.1 - (1 - this.scale) * 0.25;
+    f.uExposure.value = this.mood.cur.exposure; f.uFlareOn.value = this.flareVis() * this.mood.cur.sunDisk; f.uBars.value = damp(f.uBars.value, this.cine && this.playing ? 1 : 0, 4, rdt);
+    this.fadeV = damp(this.fadeV, this.fadeT, 2.6, rdt); f.uFade.value = this.fadeV < 0.004 ? 0 : this.fadeV;
+    FX_DEPTH_U.tSceneDepth.value = this.pipe.rtScene.depthTexture; FX_DEPTH_U.uFxRes.value.copy(this.pipe.size); FX_DEPTH_U.uFxNF.value.set(this.camera.near, this.camera.far);
+    this.fx.update(dt, rdt, cp, P.vel, this.cine ? 0.004 : 0.004 + spd * 0.055, clamp01(G.uCorona.value));
+    this.pipe.update(dt, this.camera);
+    this.renderer.info.reset();
+    this.pipe.render(this.scene, this.fxScene, this.camera);
+    this.hud.update(rdt); this.hud.e.unlock.classList.toggle('off', !(this.playing && !this.cine && !this.paused && !this.input.locked));
+    this.audio.update(clamp01((P.speed - 20) / 140) * (this.playing ? 1 : 0.4), P.skim, P.boosting && this.playing, this.heat);
   }
-
-  start(mode) {
-    this.audio.init();
-    this.mode = mode;
-    this._resetRaceStats();
-    this.track.reset();
-    const s = this.track.startFrame();
-    this.player.placeAt(s.pos, s.dir);
-    this.rig.snap();
-    this.hud.setVisible(true);
-    this._overlay(null);
-    this.input.lock();
-    if (mode === 'race') {
-      this.rivals.gridStart();
-      this.state = 'countdown';
-      this.countdown = 3;
-      this.hud.message('3', 0.9, 'count');
-      this.audio.beep(false);
-    } else {
-      this.rivals.scatter(-140);
-      this.state = 'playing';
-      this.player.speed = 75;
-      this.hud.message('自由飞行 · 探索 Aeloria', 2.2, 'info');
-    }
+  flareVis() { // 太阳是否被山体遮住
+    if (((this.shadowTick++) & 7) === 0) { const a = this.camera.position, b = a.clone().addScaledVector(G.uSunDir.value, 2600), d = this.camera.getWorldDirection(new THREE.Vector3()).dot(G.uSunDir.value); this.fv = d > 0.55 && !this.world.blocked(a, b) ? clamp((d - 0.55) * 3, 0, 1) : 0; }
+    return (this.fk = damp(this.fk || 0, this.fv, 8, this.rdt));
   }
-
-  pause() {
-    if (this.state !== 'playing' && this.state !== 'countdown') return;
-    this.prevState = this.state;
-    this.state = 'paused';
-    this.input.unlock();
-    this._overlay('pause');
-  }
-
-  resume() {
-    if (this.state !== 'paused') return;
-    this.state = this.prevState;
-    this._overlay(null);
-    this.input.lock();
-    this.clock.getDelta();
-  }
-
-  _finish() {
-    this.state = 'finished';
-    const total = this.raceTime;
-    this.finishTime = total;
-    const isRecord = this.best == null || total < this.best;
-    if (isRecord) {
-      this.best = total;
-      saveBest(total);
-    }
-    this.autoU = this.track.nearestU(this.player.position);
-    this.input.unlock();
-    this.audio.fanfare();
-    document.getElementById('resTotal').textContent = formatTime(total);
-    const L = this.track.length * this.totalLaps;
-    const final = this.rivals.list.map((r) => ({
-      name: r.def.name, color: r.def.color, me: false,
-      time: r.finished ? r.finishTime : total + (L - r.s) / Math.max(r.cur, 80), est: !r.finished,
-    }));
-    final.push({ name: '你', color: '#ffffff', me: true, time: total, est: false });
-    final.sort((a, b) => a.time - b.time);
-    const place = final.findIndex((f) => f.me) + 1;
-    document.getElementById('resTitle').textContent = place === 1 ? '冠军！' : '竞速完成';
-    document.getElementById('resPlace').textContent = `第 ${place} 名 / ${final.length}`;
-    document.getElementById('resStandings').innerHTML = final
-      .map((f, i) => `<div class="row${f.me ? ' me' : ''}"><span>${i + 1}</span><span class="dot" style="background:${f.color};color:${f.color}"></span><span>${f.name}</span><span class="t">${f.est ? '≈ ' : ''}${formatTime(f.time)}</span></div>`)
-      .join('');
-    document.getElementById('recordBadge').classList.toggle('hidden', !isRecord);
-    const rows = this.lapTimes.map((t, i) => [`第 ${i + 1} 圈`, formatTime(t)]);
-    rows.push(['最佳成绩', formatTime(this.best)], ['遭受雷击', `${this.strikes} 次`], ['撞击山体', `${this.collisions} 次`]);
-    document.getElementById('resGrid').innerHTML = rows.map(([k, v]) => `<div>${k}</div><div class="v">${v}</div>`).join('');
-    this._overlay('results');
-  }
-
-  _onKey(code) {
-    switch (code) {
-      case 'KeyN':
-        this.nightTarget = this.nightTarget > 0.5 ? 0 : 1;
-        this.hud.message(this.nightTarget ? '夜幕降临 · 生物荧光苏醒' : '晨光重回 Aeloria', 2, 'info');
-        break;
-      case 'KeyT': {
-        const ev = [];
-        this.storm.force(ev);
-        ev.forEach((e) => this._onStormEvent(e));
-        if (!ev.length) this.hud.message('风暴已经在路上了……', 1.5, 'info');
-        break;
-      }
-      case 'KeyM':
-        this.audio.setMuted(!this.audio.muted);
-        this.hud.message(this.audio.muted ? '已静音' : '声音已开启', 1, 'info');
-        break;
-      case 'KeyC':
-        this.hud.message(this.rig.cycle(), 1, 'info');
-        break;
-      case 'KeyP':
-      case 'Escape':
-        if (this.state === 'paused') this.resume();
-        else this.pause();
-        break;
-      case 'KeyR':
-        if (this.state !== 'menu') this.start(this.mode);
-        break;
-    }
-  }
-
-  _onStormEvent(ev) {
-    const inGame = this.state === 'playing' || this.state === 'countdown';
-    switch (ev.type) {
-      case 'phase':
-        if (ev.state === 'warning') {
-          if (inGame) this.hud.message('⚠ 风暴正在逼近', 2.5, 'warn');
-          this.audio.thunder(1400);
-        } else if (ev.state === 'storm') {
-          if (inGame) this.hud.message('⛈ 雷暴来袭！', 2, 'storm');
-        } else if (ev.state === 'clearing') {
-          if (inGame) this.hud.message('风暴渐息', 1.8, 'info');
-        }
-        break;
-      case 'gust':
-        if (inGame) this.hud.message('强阵风！', 1.2, 'warn');
-        this.audio.gust();
-        break;
-      case 'charge':
-        if (ev.isPlayer) {
-          if (inGame) this.hud.message('⚡ 雷电锁定！快闪避！', 1.0, 'danger');
-          this.audio.charge();
-        } else if (ev.pos.distanceTo(this.player.position) < 600) {
-          if (inGame) this.hud.message(`⚡ 雷电锁定了${ev.target.def.name}`, 1.0, 'info');
-          this.audio.charge();
-        }
-        break;
-      case 'strike': {
-        this.audio.thunder(ev.dist);
-        const near = clamp(1 - ev.dist / 700, 0, 1);
-        this.rig.shake(near * 0.6);
-        this.hud.flash(near * 0.35);
-        if (ev.hit && this.state === 'playing') {
-          this.player.stun();
-          this.strikes++;
-          this.hud.message('遭受雷击！', 1.6, 'danger');
-          this.hud.flash(0.9);
-          this.audio.zap();
-          this.rig.shake(1.3);
-          this.particles.burst(this.player.position, COL_ZAP, 120, 60, 0.9);
-        }
-        for (const rv of ev.rivalsHit) {
-          rv.stunTime = 1.4;
-          rv.cur *= 0.5;
-          this.particles.burst(rv.position, COL_ZAP, 80, 50, 0.8);
-          if (inGame && this.mode === 'race' && !ev.hit) this.hud.message(`${rv.def.name} 被闪电击中！`, 1.4, 'storm');
-        }
-        break;
-      }
-    }
-  }
-
-  // —— 主循环 ——
-  _tick() {
-    const dt = Math.min(this.clock.getDelta(), 0.05);
-    if (this.state !== 'paused') this._simulate(dt);
-    this.composer.render(dt);
-  }
-
-  _simulate(dt) {
-    this.time += dt;
-    this.night = damp(this.night, this.nightTarget, 0.8, dt);
-    const events = [];
-    this.storm.update(dt, this.camera, this.player, events, this.state === 'playing');
-    events.forEach((e) => this._onStormEvent(e));
-
-    switch (this.state) {
-      case 'menu':
-      case 'finished':
-        this._autopilot(dt);
-        break;
-      case 'countdown':
-        this._countdown(dt);
-        break;
-      case 'playing':
-        this._play(dt);
-        break;
-    }
-    const rivalEvents = this.rivals.update(dt, {
-      state: this.state, mode: this.mode, time: this.time, raceTime: this.raceTime, totalLaps: this.totalLaps,
-      playerProgress: this.playerProgress(), wind: this.storm.wind, turbulence: this.storm.turbulence,
-    });
-    for (const ev of rivalEvents) {
-      if (ev.type === 'rivalFinish' && this.state === 'playing') this.hud.message(`${ev.rival.def.name} 冲过了终点`, 1.6, 'info');
-    }
-    this.rivals.updateVisuals(this.night, this.storm.intensity);
-    if (this.mode === 'race' && this.state !== 'menu') {
-      this.standings = this.rivals.standings({
-        progress: this.playerProgress(), finished: this.finishTime != null, time: this.finishTime,
-      });
-    }
-    this.player.updateTrails(this.storm.intensity);
-    this.rig.update(dt, this.player, this.storm.turbulence);
-    this.camera.updateMatrixWorld();
-
-    const fog = this.scene.fog;
-    const pal = this.atmo.update(dt, this.camera, this.time, this.storm.intensity, this.night, this.storm.flash);
-    const pointScale = (this.renderer.domElement.height * 0.5) / Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
-    this.cloudSea.update(this.time, this.camera, pal, fog, this.night, this.storm.flash);
-    this.cloudBank.update(pal, fog);
-    this.sprites.update(this.time, this.night, this.storm.intensity, fog, pointScale);
-    this.track.update(this.time, dt, fog.density, pointScale);
-    this.mountains.update(this.time, this.night, fog);
-    this.soulTree.update(this.time, this.night, fog);
-    this.player.setNight(this.night);
-    this.particles.update(dt);
-
-    const inFlight = this.state === 'playing';
-    this.audio.update(clamp((this.player.speed - 30) / 200, 0, 1), this.storm.intensity, inFlight);
-    if (this.state !== 'menu') this.hud.update(dt, this);
-  }
-
-  /** 玩家沿赛道的进度（与对手的 s 同一度量） */
-  playerProgress() {
-    if (this.finishTime != null) return this.track.length * this.totalLaps;
-    const sp = this.track.length / this.track.count;
-    if (this.ringsPassed === 0) return -this.player.position.distanceTo(this.track.rings[0].pos);
-    const d = this.player.position.distanceTo(this.track.nextRing.pos);
-    return (this.ringsPassed - 1) * sp + Math.max(0, sp - d);
-  }
-
-  _autopilot(dt) {
-    this.autoU = (this.autoU + (85 / this.track.length) * dt) % 1;
-    const c = this.track.curve;
-    const target = c.getPointAt(this.autoU);
-    target.y += Math.sin(this.time * 0.5) * 12 + 18;
-    const ahead = c.getPointAt((this.autoU + 0.004) % 1);
-    ahead.y += Math.sin((this.time + 0.4) * 0.5) * 12 + 18;
-    const dir = ahead.sub(target).normalize();
-    this.player.autopilot(dt, target, dir);
-  }
-
-  _countdown(dt) {
-    const before = Math.ceil(this.countdown);
-    this.countdown -= dt;
-    const after = Math.ceil(this.countdown);
-    if (after !== before && after > 0) {
-      this.hud.message(String(after), 0.9, 'count');
-      this.audio.beep(false);
-    }
-    if (this.countdown <= 0) {
-      this.state = 'playing';
-      this.player.speed = 80;
-      this.hud.message('起飞！', 1.2, 'count go');
-      this.audio.beep(true);
-      this.audio.whoosh();
-    }
-    this.player.hover(dt, this.time);
-  }
-
-  _play(dt) {
-    const p = this.player;
-    const ctl = this.input.getControls(dt);
-    const wasBoosting = p.boosting;
-    this.prevPos.copy(p.position);
-    p.update(dt, ctl, { wind: this.storm.wind, turbulence: this.storm.turbulence, time: this.time });
-    if (p.boosting && !wasBoosting) this.audio.whoosh();
-
-    this._limits(dt);
-
-    const hit = this.mountains.collide(p.position, 3.2);
-    if (hit) {
-      const impact = p.applyCollision(hit);
-      if (impact > 25 && this.time - this.lastHit > 0.6) {
-        this.lastHit = this.time;
-        this.collisions++;
-        const k = clamp(impact / 90, 0.3, 1);
-        this.hud.message('撞上山体！', 1.1, 'warn');
-        this.audio.hit(k);
-        this.rig.shake(k);
-        this.particles.burst(p.position, COL_DUST, 40, 25, 1.2);
-      }
-    }
-
-    // 与对手擦碰
-    for (const r of this.rivals.list) {
-      const d = p.position.distanceTo(r.position);
-      if (d < 7 && d > 1e-3) {
-        const n = this._bump.subVectors(p.position, r.position).normalize();
-        p.position.addScaledVector(n, 7 - d);
-        r.drift.x += (n.x * p.forward.z - n.z * p.forward.x) * 2; // 对手也被撞得偏开一点
-        if (this.time - this.lastBump > 1) {
-          this.lastBump = this.time;
-          p.speed *= 0.92;
-          this.audio.hit(0.3);
-          this.rig.shake(0.3);
-        }
-      }
-    }
-
-    const idx = this.track.checkPass(this.prevPos, p.position);
-    if (idx >= 0) this._onRing(idx);
-
-    if (this.mode === 'race') this.raceTime += dt;
-    else this.flightTime += dt;
-  }
-
-  _onRing(idx) {
-    const ring = this.track.rings[idx];
-    const p = this.player;
-    this.audio.chime(this.ringsPassed);
-    this.particles.burst(ring.pos, COL_GOLD, 90, 45, 1.3, p.velocity.clone().multiplyScalar(0.5));
-    p.energy = Math.min(100, p.energy + 18);
-    p.speed = Math.min(p.speed + 10, 240);
-    this.ringsPassed++;
-    this.ringsInLap = idx === 0 ? 1 : this.ringsInLap + 1;
-    if (this.mode !== 'race') return;
-    if (idx === 0 && this.ringsPassed > 1) {
-      this.lapTimes.push(this.raceTime - this.lapStart);
-      this.lapStart = this.raceTime;
-      this.lap++;
-      if (this.lap > this.totalLaps) {
-        this._finish();
-        return;
-      }
-      this.audio.lapChime();
-      this.hud.message(this.lap === this.totalLaps ? '最后一圈！' : `第 ${this.lap} 圈`, 2, 'lap');
-    }
-  }
-
-  _limits(dt) {
-    const p = this.player;
-    const pos = p.position;
-    const warn = (msg) => {
-      if (this.time - this.lastWarn > 3) {
-        this.lastWarn = this.time;
-        this.hud.message(msg, 1.6, 'warn');
-      }
-    };
-    if (pos.y < -118) {
-      pos.y = -118;
-      p.pitch = Math.max(p.pitch, 0.35);
-      p.speed *= 0.985;
-      warn('云海之下是无尽深渊！');
-    }
-    if (pos.y > 1300) {
-      p.pitch = Math.min(p.pitch, -0.15);
-      warn('空气太稀薄了');
-    }
-    const r = Math.hypot(pos.x, pos.z);
-    if (r > 3300) {
-      p.yaw = dampAngle(p.yaw, Math.atan2(pos.x, pos.z), 1.5, dt);
-      warn('已飞离赛区，正在返航');
-    }
+  fitShadow() {
+    const s = this.sun, c = this.camera, S = G.uSunDir.value, E = 330, f = c.getWorldDirection(new THREE.Vector3()), t = s.target.position;
+    const cam = s.shadow.camera; if (cam.right !== E) { cam.left = cam.bottom = -E; cam.right = cam.top = E; cam.near = 1; cam.far = 2400; cam.updateProjectionMatrix(); }
+    const d = this.cine && this.state !== 'menu' ? 200 : 215; t.copy(c.position).addScaledVector(f, d);
+    // 对齐到纹素，消除阴影抖动
+    const tx = (E * 2) / this.pipe.q.shadow, r = new THREE.Vector3().crossVectors(S, new THREE.Vector3(0, 1, 0)).normalize(), u = new THREE.Vector3().crossVectors(r, S), a = t.dot(r), b = t.dot(u);
+    t.addScaledVector(r, Math.round(a / tx) * tx - a).addScaledVector(u, Math.round(b / tx) * tx - b); s.position.copy(t).addScaledVector(S, 1200); t.x += 0; s.target.updateMatrixWorld();
   }
 }
 
-// 先让“加载中”画面绘制出来，再同步生成世界
-setTimeout(() => {
-  try {
-    window.aeloria = new Game();
-  } catch (err) {
-    console.error(err);
-    const el = document.querySelector('#loading .loading-text');
-    if (el) el.textContent = '启动失败：' + (err && err.message ? err.message : err) + '（需要支持 WebGL2 的浏览器）';
-  }
-}, 50);
+const game = new Game();
+game.init().catch((e) => { console.error(e); $('#load p').textContent = '加载失败：' + e.message; });
+if (import.meta.env.DEV) {
+  // 开发用：逐帧步进与摆机位
+  const V3 = THREE.Vector3;
+  window.__game = game;
+  window.__G = G;
+  window.dbg = {
+    step(n, dt = 1 / 60) { for (let i = 0; i < n; i++) game.frame(dt); },
+    hide() { for (const s of ['#hud', '#menu', '#ov', '#cap', '#card', '#unlock', '#load']) { const e = document.querySelector(s); if (e) e.style.display = 'none'; } },
+    show() { for (const s of ['#hud', '#menu', '#ov', '#cap', '#card', '#unlock']) document.querySelector(s).style.display = ''; },
+    async free(mode = 'free') { while (game.state === 'load') await new Promise((r) => setTimeout(r, 200)); game.frozen = true; window.__dbg = true; game.begin(mode); this.hide(); this.step(60); },
+    view(p, l, f = 50, n = 24) { game.cine = true; game.state = 'play'; game.director.camFn = () => game.director.cam(new V3(...p), new V3(...l), f); this.step(n); game.pipe.fx.uBars.value = 0; this.step(1); },
+    rel(p, l, f = 40, n = 24) { game.cine = true; game.director.camFn = () => game.director.cam(new V3(...p).add(game.player.pos), new V3(...l).add(game.player.pos), f); this.step(n); },
+  };
+}
